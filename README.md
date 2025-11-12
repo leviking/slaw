@@ -32,7 +32,7 @@ Key CLI flags:
 - `-m model` temporary model override (also available via `/model foo`)
 - `-S prompt` override the compiled-in system prompt
 - `-n` dry-run mode (echoes replies without network access)
-- `-e` mirror your own lines into `<session>/out` so even a bare `tail -f` sees both sides
+- `-q` suppress the default local echo if another frontend already shows your keystrokes
 
 Commands typed in lchat (or written to the fifo) that begin with `/` are intercepted:
 - `/reset` drop history but keep the active system prompt

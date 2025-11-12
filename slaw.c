@@ -106,7 +106,7 @@ usage(const char *err)
 {
 	if (err && *err)
 		fprintf(stderr, "%s\n", err);
-	fprintf(stderr, "usage: %s [-n] [-e] [-d dir] [-s session] [-t transport]"
+	fprintf(stderr, "usage: %s [-n] [-q] [-d dir] [-s session] [-t transport]"
 	    " [-m model] [-S prompt]\n", argv0 ? argv0 : "slaw");
 	exit(EXIT_FAILURE);
 }
@@ -1196,7 +1196,7 @@ main(int argc, char *argv[])
 	char *outpath = NULL;
 	char *histpath = NULL;
 	bool dry_run = false;
-	bool echo_input = false;
+	bool echo_input = true;
 	FILE *input = NULL;
 	FILE *out = NULL;
 	FILE *history = NULL;
@@ -1225,8 +1225,8 @@ main(int argc, char *argv[])
 	case 'n':
 		dry_run = true;
 		break;
-	case 'e':
-		echo_input = true;
+	case 'q':
+		echo_input = false;
 		break;
 	case 'V':
 		printf("slaw %s\n", VERSION);
