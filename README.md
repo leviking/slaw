@@ -33,6 +33,7 @@ Key CLI flags:
 - `-S prompt` override the compiled-in system prompt
 - `-n` dry-run mode (echoes replies without network access)
 - `-q` suppress the default local echo if another frontend already shows your keystrokes
+- `-N nick` rename the assistant tag in `<session>/out` so multiple models stay distinguishable
 
 Commands typed in lchat (or written to the fifo) that begin with `/` are intercepted:
 - `/reset` drop history but keep the active system prompt

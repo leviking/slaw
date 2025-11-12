@@ -26,6 +26,7 @@ char *argf_;
 #include "config.h"
 
 #define LEN(x) (sizeof(x) / sizeof((x)[0]))
+static const char *default_assistant_nick = "slaw";
 
 enum role {
 	ROLE_SYSTEM,
@@ -107,7 +108,7 @@ usage(const char *err)
 	if (err && *err)
 		fprintf(stderr, "%s\n", err);
 	fprintf(stderr, "usage: %s [-n] [-q] [-d dir] [-s session] [-t transport]"
-	    " [-m model] [-S prompt]\n", argv0 ? argv0 : "slaw");
+	    " [-m model] [-S prompt] [-N nick]\n", argv0 ? argv0 : "slaw");
 	exit(EXIT_FAILURE);
 }
 
@@ -1189,6 +1190,7 @@ main(int argc, char *argv[])
 	const char *root_override = NULL;
 	char *model_override = NULL;
 	char *system_prompt = NULL;
+	char *assistant_nick = NULL;
 	const struct transport *tp;
 	const char *root;
 	char *state_dir = NULL;
@@ -1228,6 +1230,10 @@ main(int argc, char *argv[])
 	case 'q':
 		echo_input = false;
 		break;
+	case 'N':
+		free(assistant_nick);
+		assistant_nick = xstrdup(EARGF("missing nick"));
+		break;
 	case 'V':
 		printf("slaw %s\n", VERSION);
 		return 0;
@@ -1238,6 +1244,9 @@ main(int argc, char *argv[])
 
 	if (argc)
 		usage("extra arguments");
+
+	if (assistant_nick == NULL)
+		assistant_nick = xstrdup(default_assistant_nick);
 
 	ensure_name(session);
 	tp = select_transport(transport_name);
@@ -1311,19 +1320,19 @@ main(int argc, char *argv[])
 			continue;
 		}
 
-		conversation_append(&conv, ROLE_USER, line);
-		log_history(history, ROLE_USER, line);
-		if (echo_input)
-			log_lines(out, "me", line);
+			conversation_append(&conv, ROLE_USER, line);
+			log_history(history, ROLE_USER, line);
+			if (echo_input)
+				log_lines(out, "me", line);
 
-		if (dry_run) {
-			char buf[256];
-			snprintf(buf, sizeof buf, "(dry-run echo) %s", line);
-			conversation_append(&conv, ROLE_ASSISTANT, buf);
-			log_history(history, ROLE_ASSISTANT, buf);
-			log_lines(out, "slaw", buf);
-			continue;
-		}
+			if (dry_run) {
+				char buf[256];
+				snprintf(buf, sizeof buf, "(dry-run echo) %s", line);
+				conversation_append(&conv, ROLE_ASSISTANT, buf);
+				log_history(history, ROLE_ASSISTANT, buf);
+				log_lines(out, assistant_nick, buf);
+				continue;
+			}
 
 		char errbuf[256];
 		char *body = build_request(&conv, tp, model_override,
@@ -1347,11 +1356,11 @@ main(int argc, char *argv[])
 		}
 		free(raw);
 
-		conversation_append(&conv, ROLE_ASSISTANT, assistant);
-		log_history(history, ROLE_ASSISTANT, assistant);
-		log_lines(out, "slaw", assistant);
-		free(assistant);
-	}
+			conversation_append(&conv, ROLE_ASSISTANT, assistant);
+			log_history(history, ROLE_ASSISTANT, assistant);
+			log_lines(out, assistant_nick, assistant);
+			free(assistant);
+		}
 
 	free(line);
 	conversation_free(&conv);
@@ -1364,6 +1373,7 @@ main(int argc, char *argv[])
 		close(keepfd);
 	free(system_prompt);
 	free(model_override);
+	free(assistant_nick);
 	free(state_dir);
 	free(inpath);
 	free(outpath);
