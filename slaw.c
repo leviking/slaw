@@ -72,6 +72,9 @@ static void format_timestamp(char *, size_t);
 static void conversation_init(struct conversation *, size_t);
 static void conversation_clear(struct conversation *);
 static void conversation_free(struct conversation *);
+static void conversation_remove_at(struct conversation *, size_t);
+static void conversation_pop(struct conversation *);
+static void conversation_pop_role(struct conversation *, enum role);
 static void conversation_reset(struct conversation *, const char *);
 static void conversation_append(struct conversation *, enum role, const char *);
 static void emit_status(FILE *, const char *);
@@ -80,6 +83,9 @@ static int handle_command(const char *, struct conversation *, const struct tran
 static uint32_t parse_u16(const char *);
 static size_t encode_utf8(uint32_t, char *);
 static const char *skip_ws(const char *);
+static const char *find_matching(const char *, char, char);
+static char *json_decode_string(const char *, const char **, char *, size_t);
+static char *parse_content_array(const char *, const char **, char *, size_t);
 
 static void
 die(const char *fmt, ...)
@@ -100,7 +106,7 @@ usage(const char *err)
 {
 	if (err && *err)
 		fprintf(stderr, "%s\n", err);
-	fprintf(stderr, "usage: %s [-n] [-d dir] [-s session] [-t transport]"
+	fprintf(stderr, "usage: %s [-n] [-e] [-d dir] [-s session] [-t transport]"
 	    " [-m model] [-S prompt]\n", argv0 ? argv0 : "slaw");
 	exit(EXIT_FAILURE);
 }
@@ -385,45 +391,70 @@ skip_ws(const char *s)
 	return s;
 }
 
-static int
-parse_response(const char *json, char **out, char *errbuf, size_t errlen)
+static const char *
+find_matching(const char *s, char open, char close)
 {
-	const char *needle = "\"message\"";
-	const char *msg = strstr(json, needle);
-	const char *ctx = msg ? msg : json;
-	const char *content = strstr(ctx, "\"content\"");
-	char *buf = NULL;
+	int depth = 1;
+	const char *p = s + 1;
+	bool in_string = false;
+
+	while (*p) {
+		if (in_string) {
+			if (*p == '\\' && p[1]) {
+				p += 2;
+				continue;
+			}
+			if (*p == '"') {
+				in_string = false;
+				p++;
+				continue;
+			}
+			p++;
+			continue;
+		}
+		if (*p == '"') {
+			in_string = true;
+			p++;
+			continue;
+		}
+		if (*p == open) {
+			depth++;
+		} else if (*p == close) {
+			depth--;
+			if (depth == 0)
+				return p + 1;
+		}
+		p++;
+	}
+	return NULL;
+}
+
+static char *
+json_decode_string(const char *src, const char **endptr,
+    char *errbuf, size_t errlen)
+{
 	size_t cap = 256, len = 0;
+	char *buf;
+	bool closed = false;
 
-	if (content == NULL) {
-		snprintf(errbuf, errlen, "response missing content");
-		return -1;
+	if (src == NULL || *src != '"') {
+		snprintf(errbuf, errlen, "expected string token");
+		return NULL;
 	}
-
-	content = strchr(content, ':');
-	if (content == NULL) {
-		snprintf(errbuf, errlen, "malformed content field");
-		return -1;
-	}
-	content = skip_ws(content + 1);
-	if (*content != '"') {
-		snprintf(errbuf, errlen, "unexpected content token");
-		return -1;
-	}
-	content++;
-
 	buf = xmalloc(cap);
+	src++;
 
-	while (*content) {
-		if (*content == '"') {
-			content++;
+	while (*src) {
+		if (*src == '"') {
+			src++;
+			closed = true;
 			break;
 		}
-		if (*content == '\\') {
-			content++;
-			if (*content == '\0')
+		if (*src == '\\') {
+			src++;
+			if (*src == '\0')
 				break;
-			switch (*content) {
+			switch (*src) {
 			case '"':
 			case '\\':
 			case '/':
@@ -431,7 +462,7 @@ parse_response(const char *json, char **out, char *errbuf, size_t errlen)
 					cap *= 2;
 					buf = xrealloc(buf, cap);
 				}
-				buf[len++] = *content;
+				buf[len++] = *src;
 				break;
 			case 'b':
 				if (len + 1 >= cap) {
@@ -469,24 +500,24 @@ parse_response(const char *json, char **out, char *errbuf, size_t errlen)
 				buf[len++] = '\t';
 				break;
 			case 'u': {
-				if (!content[1] || !content[2] || !content[3] || !content[4]) {
+				if (!src[1] || !src[2] || !src[3] || !src[4]) {
 					snprintf(errbuf, errlen, "short unicode escape");
 					free(buf);
-					return -1;
+					return NULL;
 				}
-				uint32_t code = parse_u16(content + 1);
-				content += 4;
+				uint32_t code = parse_u16(src + 1);
+				src += 4;
 				if (code >= 0xD800 && code <= 0xDBFF) {
-					if (content[1] == '\\' && content[2] == 'u') {
-						if (!content[3] || !content[4] || !content[5] || !content[6]) {
+					if (src[1] == '\\' && src[2] == 'u') {
+						if (!src[3] || !src[4] || !src[5] || !src[6]) {
 							snprintf(errbuf, errlen, "short surrogate");
 							free(buf);
-							return -1;
+							return NULL;
 						}
-						uint32_t low = parse_u16(content + 3);
+						uint32_t low = parse_u16(src + 3);
 						if (low >= 0xDC00 && low <= 0xDFFF) {
 							code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
-							content += 6;
+							src += 6;
 						}
 					}
 				}
@@ -506,7 +537,7 @@ parse_response(const char *json, char **out, char *errbuf, size_t errlen)
 					cap *= 2;
 					buf = xrealloc(buf, cap);
 				}
-				buf[len++] = *content;
+				buf[len++] = *src;
 				break;
 			}
 		} else {
@@ -514,17 +545,165 @@ parse_response(const char *json, char **out, char *errbuf, size_t errlen)
 				cap *= 2;
 				buf = xrealloc(buf, cap);
 			}
-			buf[len++] = *content;
+			buf[len++] = *src;
 		}
-		content++;
+		src++;
 	}
 
-	if (buf == NULL) {
-		snprintf(errbuf, errlen, "empty response");
-		return -1;
+	if (!closed) {
+		free(buf);
+		snprintf(errbuf, errlen, "unterminated string");
+		return NULL;
 	}
 
 	buf[len] = '\0';
+	if (endptr)
+		*endptr = src;
+	return buf;
+}
+
+static char *
+parse_content_array(const char *src, const char **endptr,
+    char *errbuf, size_t errlen)
+{
+	const char *end = find_matching(src, '[', ']');
+	const char *cursor;
+	size_t cap = 256, len = 0;
+	char *buf;
+	bool appended = false;
+
+	if (end == NULL) {
+		snprintf(errbuf, errlen, "unterminated content array");
+		return NULL;
+	}
+
+	cursor = src + 1;
+	buf = xmalloc(cap);
+
+	while (cursor < end) {
+		const char *text_key = strstr(cursor, "\"text\"");
+		const char *colon;
+		const char *value;
+		char *piece;
+		const char *after;
+		size_t piece_len;
+
+		if (text_key == NULL || text_key >= end)
+			break;
+		colon = strchr(text_key, ':');
+		if (colon == NULL || colon >= end) {
+			cursor = text_key + 6;
+			continue;
+		}
+		value = skip_ws(colon + 1);
+		if (value >= end) {
+			cursor = end;
+			break;
+		}
+		if (*value != '"') {
+			cursor = value + 1;
+			continue;
+		}
+
+		piece = json_decode_string(value, &after, errbuf, errlen);
+		if (piece == NULL) {
+			free(buf);
+			return NULL;
+		}
+		piece_len = strlen(piece);
+		if (piece_len > 0) {
+			if (appended) {
+				if (len + 1 >= cap) {
+					cap *= 2;
+					buf = xrealloc(buf, cap);
+				}
+				buf[len++] = '\n';
+			}
+			if (len + piece_len + 1 >= cap) {
+				while (len + piece_len + 1 >= cap)
+					cap *= 2;
+				buf = xrealloc(buf, cap);
+			}
+			memcpy(buf + len, piece, piece_len);
+			len += piece_len;
+			buf[len] = '\0';
+			appended = true;
+		}
+		free(piece);
+		cursor = after;
+	}
+
+	if (!appended) {
+		free(buf);
+		snprintf(errbuf, errlen, "response missing text content");
+		return NULL;
+	}
+
+	if (endptr)
+		*endptr = end;
+	buf[len] = '\0';
+	return buf;
+}
+
+static int
+parse_response(const char *json, char **out, char *errbuf, size_t errlen)
+{
+	const char *ctx = strstr(json, "\"choices\"");
+	const char *msg;
+	const char *content;
+	const char *colon;
+	const char *value;
+	char *buf;
+
+	if (ctx == NULL)
+		ctx = json;
+	msg = strstr(ctx, "\"message\"");
+	if (msg == NULL)
+		msg = strstr(json, "\"message\"");
+	content = msg ? strstr(msg, "\"content\"") : NULL;
+	if (content == NULL)
+		content = strstr(ctx, "\"content\"");
+	if (content == NULL) {
+		const char *errfield = strstr(json, "\"error\"");
+		if (errfield) {
+			const char *msgfield = strstr(errfield, "\"message\"");
+			if (msgfield) {
+				colon = strchr(msgfield, ':');
+				if (colon) {
+					value = skip_ws(colon + 1);
+					if (*value == '"') {
+						char *errtext = json_decode_string(value, NULL, errbuf, errlen);
+						if (errtext) {
+							snprintf(errbuf, errlen, "%s", errtext);
+							free(errtext);
+							return -1;
+						}
+					}
+				}
+			}
+			snprintf(errbuf, errlen, "transport error");
+			return -1;
+		}
+		snprintf(errbuf, errlen, "response missing content");
+		return -1;
+	}
+
+	colon = strchr(content, ':');
+	if (colon == NULL) {
+		snprintf(errbuf, errlen, "malformed content field");
+		return -1;
+	}
+	value = skip_ws(colon + 1);
+	if (*value == '"') {
+		buf = json_decode_string(value, NULL, errbuf, errlen);
+	} else if (*value == '[') {
+		buf = parse_content_array(value, NULL, errbuf, errlen);
+	} else {
+		snprintf(errbuf, errlen, "unexpected content token");
+		return -1;
+	}
+	if (buf == NULL)
+		return -1;
 	*out = buf;
 	return 0;
 }
@@ -706,6 +885,36 @@ conversation_clear(struct conversation *conv)
 }
 
 static void
+conversation_remove_at(struct conversation *conv, size_t idx)
+{
+	if (idx >= conv->len)
+		return;
+	free(conv->items[idx].text);
+	if (idx + 1 < conv->len)
+		memmove(&conv->items[idx], &conv->items[idx + 1],
+		    (conv->len - idx - 1) * sizeof(*conv->items));
+	conv->len--;
+}
+
+static void
+conversation_pop(struct conversation *conv)
+{
+	if (conv->len == 0)
+		return;
+	conversation_remove_at(conv, conv->len - 1);
+}
+
+static void
+conversation_pop_role(struct conversation *conv, enum role role)
+{
+	if (conv->len == 0)
+		return;
+	if (conv->items[conv->len - 1].role != role)
+		return;
+	conversation_pop(conv);
+}
+
+static void
 conversation_free(struct conversation *conv)
 {
 	conversation_clear(conv);
@@ -715,16 +924,29 @@ conversation_free(struct conversation *conv)
 static void
 conversation_evict(struct conversation *conv)
 {
-	size_t idx;
+	size_t start = 0;
+	bool trimmed_user = false;
+	bool trimmed_assistant = false;
 
 	if (conv->len == 0)
 		return;
-	idx = conv->len > 1 ? 1 : 0;
-	free(conv->items[idx].text);
-	if (conv->len - idx - 1 > 0)
-		memmove(&conv->items[idx], &conv->items[idx + 1],
-		    (conv->len - idx - 1) * sizeof(*conv->items));
-	conv->len--;
+	if (conv->items[0].role == ROLE_SYSTEM)
+		start = 1;
+	if (start >= conv->len) {
+		conversation_pop(conv);
+		return;
+	}
+
+	while (start < conv->len && (!trimmed_user || !trimmed_assistant)) {
+		enum role role = conv->items[start].role;
+		conversation_remove_at(conv, start);
+		if (role == ROLE_USER)
+			trimmed_user = true;
+		else if (role == ROLE_ASSISTANT)
+			trimmed_assistant = true;
+		else if (start == 0)
+			break;
+	}
 }
 
 static void
@@ -810,6 +1032,7 @@ run_command_transport(const struct transport *tp, const char *body,
 	const char *org = getenv(organization_env);
 	char *auth = NULL;
 	char *org_header = NULL;
+	char *timeout_value = NULL;
 	size_t base = 0;
 	int pipe_stdin[2];
 	int pipe_stdout[2];
@@ -823,6 +1046,7 @@ run_command_transport(const struct transport *tp, const char *body,
 	if (key == NULL || *key == '\0') {
 		snprintf(errbuf, errlen, "%s is unset", api_key_env);
 		free(buf);
+		free(timeout_value);
 		return -1;
 	}
 	if (asprintf(&auth, "Authorization: Bearer %s", key) == -1)
@@ -830,14 +1054,24 @@ run_command_transport(const struct transport *tp, const char *body,
 	if (org && *org)
 		if (asprintf(&org_header, "OpenAI-Organization: %s", org) == -1)
 			die("asprintf");
+	if (default_timeout_ms > 0) {
+		double seconds = (double)default_timeout_ms / 1000.0;
+		if (asprintf(&timeout_value, "%.3f", seconds) == -1)
+			die("asprintf");
+	}
 
 	while (tp->cmd[base])
 		base++;
-	size_t extra = (auth ? 2 : 0) + (org_header ? 2 : 0);
+	size_t extra = (auth ? 2 : 0) + (org_header ? 2 : 0) +
+	    (timeout_value ? 2 : 0);
 	char **argv = xmalloc((base + extra + 1) * sizeof(char *));
 	size_t idx = 0;
 	for (; idx < base; idx++)
 		argv[idx] = (char *)tp->cmd[idx];
+	if (timeout_value) {
+		argv[idx++] = "-m";
+		argv[idx++] = timeout_value;
+	}
 	if (auth) {
 		argv[idx++] = "-H";
 		argv[idx++] = auth;
@@ -856,8 +1090,7 @@ run_command_transport(const struct transport *tp, const char *body,
 		die("fork:");
 	if (pid == 0) {
 		if (dup2(pipe_stdin[0], STDIN_FILENO) == -1 ||
-		    dup2(pipe_stdout[1], STDOUT_FILENO) == -1 ||
-		    dup2(pipe_stdout[1], STDERR_FILENO) == -1)
+		    dup2(pipe_stdout[1], STDOUT_FILENO) == -1)
 			_exit(111);
 		close(pipe_stdin[0]);
 		close(pipe_stdin[1]);
@@ -883,6 +1116,7 @@ run_command_transport(const struct transport *tp, const char *body,
 			free(argv);
 			free(auth);
 			free(org_header);
+			free(timeout_value);
 			free(buf);
 			return -1;
 		}
@@ -899,6 +1133,7 @@ run_command_transport(const struct transport *tp, const char *body,
 			free(argv);
 			free(auth);
 			free(org_header);
+			free(timeout_value);
 			free(buf);
 			return -1;
 		}
@@ -922,6 +1157,7 @@ run_command_transport(const struct transport *tp, const char *body,
 		free(argv);
 		free(auth);
 		free(org_header);
+		free(timeout_value);
 		free(buf);
 		return -1;
 	}
@@ -931,6 +1167,7 @@ run_command_transport(const struct transport *tp, const char *body,
 		free(argv);
 		free(auth);
 		free(org_header);
+		free(timeout_value);
 		free(buf);
 		return -1;
 	}
@@ -940,6 +1177,7 @@ run_command_transport(const struct transport *tp, const char *body,
 	free(argv);
 	free(auth);
 	free(org_header);
+	free(timeout_value);
 	return 0;
 }
 
@@ -958,6 +1196,7 @@ main(int argc, char *argv[])
 	char *outpath = NULL;
 	char *histpath = NULL;
 	bool dry_run = false;
+	bool echo_input = false;
 	FILE *input = NULL;
 	FILE *out = NULL;
 	FILE *history = NULL;
@@ -985,6 +1224,9 @@ main(int argc, char *argv[])
 		break;
 	case 'n':
 		dry_run = true;
+		break;
+	case 'e':
+		echo_input = true;
 		break;
 	case 'V':
 		printf("slaw %s\n", VERSION);
@@ -1071,6 +1313,8 @@ main(int argc, char *argv[])
 
 		conversation_append(&conv, ROLE_USER, line);
 		log_history(history, ROLE_USER, line);
+		if (echo_input)
+			log_lines(out, "me", line);
 
 		if (dry_run) {
 			char buf[256];
@@ -1089,6 +1333,7 @@ main(int argc, char *argv[])
 		int rc = run_command_transport(tp, body, &raw, errbuf, sizeof errbuf);
 		free(body);
 		if (rc == -1) {
+			conversation_pop_role(&conv, ROLE_USER);
 			emit_status(out, errbuf);
 			continue;
 		}
@@ -1096,6 +1341,7 @@ main(int argc, char *argv[])
 		char *assistant = NULL;
 		if (parse_response(raw, &assistant, errbuf, sizeof errbuf) == -1) {
 			free(raw);
+			conversation_pop_role(&conv, ROLE_USER);
 			emit_status(out, errbuf);
 			continue;
 		}
