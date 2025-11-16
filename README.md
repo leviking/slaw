@@ -42,3 +42,4 @@ Commands typed in lchat (or written to the fifo) that begin with `/` are interce
 - prefix literal slashes with `//` to forward them to the LLM.
 
 Each assistant response lands in `<session>/out` (tailed by lchat) and every turn is mirrored to `<session>/history` in `role<TAB>text` format so scripts such as `slaw/tools/slaw-dmenu` can replay grounds. Customize transports, temperature, or token caps in `config.h`, recompile, and keep the binary tiny in the suckless spirit.
+
